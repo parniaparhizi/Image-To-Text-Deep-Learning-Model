@@ -1,0 +1,92 @@
+# ===================================================
+# test cell
+# ===================================================
+from google.colab import files
+from PIL import Image, ImageDraw, ImageFont 
+from transformers import BlipProcessor, BlipForConditionalGeneration
+import torch
+import matplotlib.pyplot as plt 
+import textwrap 
+
+# ----------------- Text Wrapping Function -----------------
+def wrap_text(text, width):
+    """Wraps text to fit within a specified character width."""
+    return textwrap.fill(text, width=50)
+
+# ----------------- Image Upload and Model Setup (UNCHANGED) -----------------
+# Uploading the image
+print("Please upload your image:")
+uploaded = files.upload()
+image_path = list(uploaded.keys())[0]
+
+# Opening the image and converting it to RGB format
+img = Image.open(image_path).convert("RGB")
+print(f"Image '{image_path}' loaded successfully!")
+
+# Caption model preparation
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+processor = BlipProcessor.from_pretrained("Salesforce/blip-image-captioning-base")
+model = BlipForConditionalGeneration.from_pretrained("Salesforce/blip-image-captioning-base").to(device)
+
+# Generating the caption
+inputs = processor(images=img, return_tensors="pt").to(device)
+out = model.generate(**inputs)
+caption = processor.decode(out[0], skip_special_tokens=True)
+
+# Printing the generated caption
+print(f"Generated caption: {caption}")
+
+# ----------------- NEW SECTION: Display Image with Wrapped Caption (Final Version) -----------------
+
+# 1. Apply Text Wrapping
+# Wrap the caption to approximately 50 characters per line
+wrapped_caption = wrap_text(caption, width=50)
+
+# 2. Create a copy of the original image
+img_with_caption = img.copy()
+
+# 3. Prepare the ImageDraw object and font
+# *** FONT SIZE REDUCED HERE ***
+FONT_SIZE = 18 
+try:
+    font = ImageFont.truetype("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf", FONT_SIZE)
+except IOError:
+    font = ImageFont.load_default()
+    print("Warning: LiberationSans-Bold font not found, using default font.")
+
+# 4. Calculate dimensions for the wrapped text
+num_lines = wrapped_caption.count('\n') + 1
+# Estimate line height based on smaller font
+LINE_HEIGHT_ESTIMATE = 25 
+total_text_height = num_lines * LINE_HEIGHT_ESTIMATE 
+
+# Define space above the image based on wrapped text height
+padding_top = total_text_height + 20 
+
+# 5. Create the new canvas
+new_img_height = img_with_caption.height + padding_top
+new_img_canvas = Image.new(img_with_caption.mode, (img_with_caption.width, new_img_height), color='white')
+new_img_canvas.paste(img_with_caption, (0, padding_top)) 
+
+# 6. Draw the text onto the new canvas
+draw_on_canvas = ImageDraw.Draw(new_img_canvas)
+canvas_width = new_img_canvas.width
+text_y = 10 
+for line in wrapped_caption.split('\n'):
+    # Note: textbbox is used here only to find the line width for centering
+    line_width = draw_on_canvas.textbbox((0, 0), line, font=font)[2]
+    text_x = (canvas_width - line_width) / 2
+    draw_on_canvas.text((text_x, text_y), line, font=font, fill=(0, 0, 0))
+    text_y += LINE_HEIGHT_ESTIMATE # Move down by the estimated line height
+
+# 7. Display the final image using matplotlib
+fig = plt.figure(figsize=(10, 10)) # Resetting figsize back to a standard 10x10
+plt.imshow(new_img_canvas)
+plt.axis('off') 
+
+# Adjust figure margins to ensure the whole image, including the text at the top, is visible.
+plt.subplots_adjust(left=0, right=1, top=1, bottom=0)
+
+plt.show(fig)
+
+print("Generated image with wrapped caption displayed above.")

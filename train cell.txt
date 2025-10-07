@@ -1,0 +1,593 @@
+!pip install ftfy regex tqdm
+!pip install git+https://github.com/openai/CLIP.git
+import os
+import csv
+import random
+from collections import Counter
+import zipfile
+import shutil
+
+import torch
+from torch import nn
+from torch.utils.data import Dataset, DataLoader, Subset
+from torchvision import transforms
+from torch.cuda.amp import autocast, GradScaler
+from PIL import Image
+import clip
+from tqdm import tqdm
+import pandas as pd
+import matplotlib.pyplot as plt
+from google.colab import drive
+
+
+
+# class  vocab
+class Vocab:
+    def __init__(self, min_freq=1, max_size=None):
+        self.min_freq = min_freq
+        self.max_size = max_size
+        self.word2idx = {}
+        self.idx2word = {}
+        self.PAD = '<PAD>'
+        self.SOS = '<SOS>'
+        self.EOS = '<EOS>'
+        self.UNK = '<UNK>'
+
+    def build_vocab(self, sentences):
+        counter = Counter()
+        for s in sentences:
+            tokens = self.tokenize(s)
+            counter.update(tokens)
+
+        items = [(w, c) for w, c in counter.items() if c >= self.min_freq]
+        items.sort(key=lambda x: (-x[1], x[0]))
+        if self.max_size:
+            items = items[:self.max_size]
+
+        idx = 0
+        for sp in [self.PAD, self.SOS, self.EOS, self.UNK]:
+            self.word2idx[sp] = idx
+            self.idx2word[idx] = sp
+            idx += 1
+
+        for w, _ in items:
+            if w in self.word2idx:
+                continue
+            self.word2idx[w] = idx
+            self.idx2word[idx] = w
+            idx += 1
+
+    def tokenize(self, s):
+        s = s.lower().strip()
+        for ch in [",", ".", "!", "?", ";", ":", "\"", "'", "(", ")"]:
+            s = s.replace(ch, ' ')
+        tokens = [t for t in s.split() if t]
+        return tokens
+
+    def encode(self, s):
+        tokens = [self.SOS] + self.tokenize(s) + [self.EOS]
+        ids = [self.word2idx.get(t, self.word2idx[self.UNK]) for t in tokens]
+        return ids
+
+    def decode(self, ids):
+        words = []
+        for i in ids:
+            w = self.idx2word.get(i, self.UNK)
+            if w == self.EOS:
+                break
+            if w in (self.SOS, self.PAD):
+                continue
+            words.append(w)
+        return ' '.join(words)
+
+    def __len__(self):
+        return len(self.word2idx)
+
+# -Flickr8kDataset
+class Flickr8kDataset(Dataset):
+    def __init__(self, images_root, captions_file, vocab, clip_preprocess, transform=None, max_caption_len=30, subset=None):
+        self.images_root = images_root
+        self.captions_file = captions_file
+        self.vocab = vocab
+        self.clip_preprocess = clip_preprocess
+        self.transform = transform
+        self.max_caption_len = max_caption_len
+
+        self.items = []  # list of (image_path, caption_text)
+        self._load_captions()
+        if subset is not None and subset < len(self.items):
+            random.seed(42)
+            self.items = random.sample(self.items, subset)
+
+    def _load_captions(self):
+        with open(self.captions_file, 'r', encoding='utf-8') as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    imgcap, caption = line.split('\t')
+                except ValueError:
+                    continue
+                img_name = imgcap.split('#')[0]
+                img_path = os.path.join(self.images_root, img_name)
+                self.items.append((img_path, caption))
+
+        initial_count = len(self.items)
+        # filtering items which exist in the path
+        self.items = [item for item in self.items if os.path.exists(item[0])]
+        print(f"number of initial captions: {initial_count}، number of captions with exsistant image: {len(self.items)}")
+
+    def __len__(self):
+        return len(self.items)
+
+    def __getitem__(self, idx):
+        img_path, caption = self.items[idx]
+        image = Image.open(img_path).convert('RGB')
+        image = self.clip_preprocess(image)
+
+        ids = self.vocab.encode(caption)
+        if len(ids) > self.max_caption_len:
+            ids = ids[:self.max_caption_len-1] + [self.vocab.word2idx[self.vocab.EOS]]
+        return image, torch.tensor(ids, dtype=torch.long)
+
+    @staticmethod
+    def collate_fn(batch):
+        images, captions = zip(*batch)
+        images = torch.stack(images, dim=0)
+        lengths = [len(c) for c in captions]
+        max_len = max(lengths)
+        padded = torch.full((len(captions), max_len), fill_value=0, dtype=torch.long)
+        for i, c in enumerate(captions):
+            padded[i, :len(c)] = c
+        return images, padded, torch.tensor(lengths, dtype=torch.long)
+
+# Encoder/Decoder/Model/Trainer classes and Dataloaders/Vocab Builder functions
+
+
+#EncoderCLIP class
+class EncoderCLIP(nn.Module):
+    def __init__(self, device='cpu'):
+        super().__init__()
+        self.device = device
+        print("loading CLIP (ViT-B/32) as Encoder...")
+        self.model, self.preprocess = clip.load('ViT-B/32', device=device)
+        print("clip loaded successfully anf its parameters freezed")
+        for p in self.model.parameters():
+            p.requires_grad = False
+
+    def forward(self, images):
+        with torch.no_grad():
+            img_features = self.model.encode_image(images)
+        img_features = img_features / img_features.norm(dim=-1, keepdim=True)
+        img_features = img_features.to(torch.float32)
+        return img_features
+
+# DecoderGRU class
+class DecoderGRU(nn.Module):
+    def __init__(self, vocab_size, embed_size=300, hidden_size=512, num_layers=1, dropout=0.3):
+        super().__init__()
+        self.vocab_size = vocab_size
+        self.embed_size = embed_size
+        self.hidden_size = hidden_size
+        self.num_layers = num_layers
+        self.embedding = nn.Embedding(vocab_size, embed_size)
+        self.img2hidden = nn.Linear(512, hidden_size)
+        self.gru = nn.GRU(embed_size, hidden_size, num_layers, batch_first=True, dropout=dropout)
+        self.fc = nn.Linear(hidden_size, vocab_size)
+
+    def forward(self, captions, img_features, lengths=None, teacher_forcing=True):
+        B, T = captions.size()
+        device = captions.device
+        embeddings = self.embedding(captions)
+        h0 = torch.tanh(self.img2hidden(img_features))
+        h0 = h0.unsqueeze(0).repeat(self.num_layers, 1, 1)
+        outputs = torch.zeros(B, T, self.vocab_size, device=device)
+
+        if teacher_forcing:
+            gru_in = embeddings[:, :-1, :]
+            out, _ = self.gru(gru_in, h0)
+            logits = self.fc(out)
+            outputs[:, 1:, :] = logits
+            return outputs
+        else:
+            input_t = embeddings[:, 0:1, :]
+            hidden = h0
+            for t in range(1, T):
+                out, hidden = self.gru(input_t, hidden)
+                logit = self.fc(out.squeeze(1))
+                outputs[:, t, :] = logit
+                next_token = logit.argmax(dim=-1)
+                input_t = self.embedding(next_token).unsqueeze(1)
+            return outputs
+
+    def generate(self, img_features, max_len=30, sos_idx=1, eos_idx=2, device='cpu'):
+        if img_features.dim() == 1:
+            img_features = img_features.unsqueeze(0)
+        B = img_features.size(0)
+        hidden = torch.tanh(self.img2hidden(img_features)).unsqueeze(0).repeat(self.num_layers, 1, 1)
+        input_t = self.embedding(torch.tensor([sos_idx] * B, device=device)).unsqueeze(1)
+
+        generated = []
+        for t in range(max_len):
+            out, hidden = self.gru(input_t, hidden)
+            logit = self.fc(out.squeeze(1))
+            next_token = logit.argmax(dim=-1)
+            generated.append(next_token.cpu().tolist())
+            if all(t == eos_idx for t in next_token.tolist()):
+                break
+            input_t = self.embedding(next_token).unsqueeze(1)
+
+        generated_transposed = list(map(list, zip(*generated)))
+        final_generated = []
+        for seq in generated_transposed:
+             padded_seq = [sos_idx] + seq
+             if len(padded_seq) < max_len:
+                padded_seq += [0] * (max_len - len(padded_seq))
+             final_generated.append(padded_seq[:max_len])
+        return final_generated
+
+# CaptioningModel class
+class CaptioningModel(nn.Module):
+    def __init__(self, encoder, decoder):
+        super().__init__()
+        self.encoder = encoder
+        self.decoder = decoder
+
+    def forward(self, images, captions, teacher_forcing=True):
+        img_feats = self.encoder(images)
+        outputs = self.decoder(captions, img_feats, teacher_forcing=teacher_forcing)
+        return outputs
+
+    def generate(self, images, max_len=30, sos_idx=1, eos_idx=2, device='cpu'):
+        img_feats = self.encoder(images)
+        gen = self.decoder.generate(img_feats, max_len=max_len, sos_idx=sos_idx, eos_idx=eos_idx, device=device)
+        return gen
+
+# Trainer class
+class Trainer:
+    def __init__(self, model, vocab, device='cpu', save_dir='./checkpoints'):
+        self.model = model
+        self.vocab = vocab
+        self.device = device
+        self.save_dir = save_dir
+        self.criterion = nn.CrossEntropyLoss(ignore_index=vocab.word2idx[vocab.PAD])
+
+    def train_epoch(self, dataloader, optimizer, epoch, clip_grad=5.0):
+        print(f"--- training started Epoch {epoch} ---")
+        self.model.train()
+        total_loss = 0.0
+        pbar = tqdm(dataloader, desc=f"Train Epoch {epoch}")
+        scaler = GradScaler()
+
+        for images, captions, lengths in pbar:
+            images = images.to(self.device)
+            captions = captions.to(self.device)
+            optimizer.zero_grad()
+
+            with autocast():
+                outputs = self.model(images, captions, teacher_forcing=True)
+                targets = captions
+                B, T, V = outputs.size()
+                outputs_flat = outputs[:, 1:, :].contiguous().view(-1, V)
+                targets_flat = targets[:, 1:].contiguous().view(-1)
+                loss = self.criterion(outputs_flat, targets_flat)
+
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(self.model.parameters(), clip_grad)
+            scaler.step(optimizer)
+            scaler.update()
+
+            total_loss += loss.item()
+            pbar.set_postfix({'loss': f'{loss.item():.4f}'})
+
+        avg_loss = total_loss / len(dataloader)
+        print(f"--- training finished Epoch {epoch}.mean Loss: {avg_loss:.4f} ---")
+        return avg_loss
+
+    @torch.no_grad()
+    def validate(self, dataloader):
+        print("--- Evaluation started ---")
+        self.model.eval()
+        total_loss = 0.0
+        for images, captions, lengths in tqdm(dataloader, desc='Valid'):
+            images = images.to(self.device)
+            captions = captions.to(self.device)
+            outputs = self.model(images, captions, teacher_forcing=True)
+            B, T, V = outputs.size()
+            outputs_flat = outputs[:, 1:, :].contiguous().view(-1, V)
+            targets_flat = captions[:, 1:].contiguous().view(-1)
+            loss = self.criterion(outputs_flat, targets_flat)
+            total_loss += loss.item()
+
+        avg_loss = total_loss / len(dataloader)
+        print(f"---Evaluation finished Mean Validation Loss: {avg_loss:.4f} ---")
+        return avg_loss
+
+    def save_checkpoint(self, epoch, optimizer, name='checkpoint.pt'):
+        path = os.path.join(self.save_dir, name)
+        state = {
+            'epoch': epoch,
+            'model_state': self.model.state_dict(),
+            'optimizer_state': optimizer.state_dict(),
+            'vocab': self.vocab.word2idx,
+        }
+        torch.save(state, path)
+        print(f"Checkpoint saved: {path}")
+
+    def load_checkpoint(self, path):
+        state = torch.load(path, map_location=self.device)
+        self.model.load_state_dict(state['model_state'])
+        print(f"Checkpoint {path} loaded.")
+
+# build_vocab_from_captions function
+def build_vocab_from_captions(captions_file, min_freq=1, max_size=None):
+    print("generating the dictionary (Vocab)...")
+    sents = []
+    with open(captions_file, 'r', encoding='utf-8') as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                _, caption = line.split('\t')
+            except ValueError:
+                continue
+            sents.append(caption)
+    vocab = Vocab(min_freq=min_freq, max_size=max_size)
+    vocab.build_vocab(sents)
+    print(f"dictionary generated,size: {len(vocab)}")
+    return vocab
+
+# ----------------- تابع make_dataloaders (با پرینت مراحل) -----------------
+def make_dataloaders(images_root, captions_file, vocab, encoder, batch_size=8, subset=None):
+    print("making datasets and dataloader...")
+    preprocess = encoder.preprocess
+    dataset = Flickr8kDataset(images_root, captions_file, vocab, clip_preprocess=preprocess, subset=subset)
+    n = len(dataset)
+    if n == 0:
+        raise ValueError("The dataset is empty. Make sure the image and caption files are in the correct paths.")
+
+    idxs = list(range(n))
+    random.seed(42)
+    random.shuffle(idxs)
+    split = int(0.9 * n)
+    train_ids, val_ids = idxs[:split], idxs[split:]
+    train_ds = Subset(dataset, train_ids)
+    val_ds = Subset(dataset, val_ids)
+    print(f"number of training samples {len(train_ds)}, Number of validation samples: {len(val_ds)}")
+
+    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, collate_fn=Flickr8kDataset.collate_fn)
+    val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, collate_fn=Flickr8kDataset.collate_fn)
+    print("dataloaders are ready")
+    return train_loader, val_loader
+
+
+def setup_colab_environment_explicit(zip_dataset_path, zip_text_path, local_data_root='./flickr8k_data'):
+    print("--- Start setting up the environment Google Colab و Google Drive ---")
+
+    # 1. Mount Google Drive
+    print("1. conncecting to Google Drive...")
+    drive.mount('/content/drive')
+    print(" Google Drive connectrd.")
+
+    # 2. Define Paths
+    LOCAL_DATA_ROOT = local_data_root
+    print(f"Local storage path for extraction: {LOCAL_DATA_ROOT}")
+
+    os.makedirs(LOCAL_DATA_ROOT, exist_ok=True)
+    print(f"local file {LOCAL_DATA_ROOT} created")
+
+    # 3. Extract Dataset
+
+    # --- extracting image files ---
+    if os.path.exists(zip_dataset_path):
+        print(f"2.1. extracting images from {zip_dataset_path}...")
+        try:
+            with zipfile.ZipFile(zip_dataset_path, 'r') as zip_ref:
+                zip_ref.extractall(LOCAL_DATA_ROOT)
+
+            # --- logic of finding and renaming image file---
+            target_images_path = os.path.join(LOCAL_DATA_ROOT, 'images')
+
+            # if 'image' already exists we delete it
+            if os.path.exists(target_images_path):
+                 shutil.rmtree(target_images_path)
+
+            # 1. checking'Flickr8k_Dataset' standerd file
+            extracted_path_1 = os.path.join(LOCAL_DATA_ROOT, 'Flickr8k_Dataset')
+
+            # 2. finding the extracted file
+            found_dir = None
+            for item in os.listdir(LOCAL_DATA_ROOT):
+                item_path = os.path.join(LOCAL_DATA_ROOT, item)
+                # A folder containing image files (e.g. with jpg extension)
+                if os.path.isdir(item_path) and any(f.lower().endswith('.jpg') for f in os.listdir(item_path)):
+                    found_dir = item_path
+                    break
+
+            if os.path.exists(extracted_path_1):
+                 os.rename(extracted_path_1, target_images_path)
+                 print(f" Images extracted and folder 'Flickr8k_Dataset' renamed to 'images'.")
+            elif found_dir:
+                 os.rename(found_dir, target_images_path)
+                 print(f"images extracted and '{os.path.basename(found_dir)}' file renamed to 'images'")
+            else:
+                 print(" Error: The extracted images folder could not be found with standard names (Flickr8k_Dataset) or by search.")
+
+        except Exception as e:
+            print(f"image extraction error: {e}")
+
+    else:
+        print(f"({zip_dataset_path}) not found in drive.")
+
+    # ---extracting image captions ---
+    if os.path.exists(zip_text_path):
+        print(f"2.2. extracting text file from {zip_text_path}...")
+        try:
+            with zipfile.ZipFile(zip_text_path, 'r') as zip_ref:
+                zip_ref.extractall(LOCAL_DATA_ROOT)
+            print("textfile (Flickr8k.token.txt) extracted.")
+        except Exception as e:
+            print(f"text extraction error: {e}")
+    else:
+        print(f" ({zip_text_path}) not found in drive.")
+
+    print("--- setting up the environment finished ---")
+
+    return LOCAL_DATA_ROOT
+
+## def main
+def main():
+    # 1. Setup Colab and Data Paths
+
+    
+    ZIP_DATASET_PATH = '/content/drive/MyDrive/Flickr8k_Dataset.zip'
+    ZIP_TEXT_PATH = '/content/drive/MyDrive/Flickr8k_text.zip'
+
+    # path in drive for saving checkpoints and logs
+    DRIVE_CHECKPOINT_FOLDER = '/content/drive/MyDrive/Flickr8k_Checkpoints'
+
+    data_root = setup_colab_environment_explicit(ZIP_DATASET_PATH, ZIP_TEXT_PATH)
+
+    # Config
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    print(f'\n device: {device}')
+
+    # Paths (اصلاح شده برای مطابقت با مسیرهای استخراج شده در فضای محلی Colab)
+    images_dir = 'images'
+    captions_file = 'Flickr8k.token.txt'
+
+    images_root = os.path.join(data_root, images_dir)
+    captions_file_path = os.path.join(data_root, captions_file)
+
+    print(f"images final path: {images_root}")
+    print(f"captions final path: {captions_file_path}")
+
+    # بررسی نهایی فایل‌ها
+    if not os.path.exists(images_root) or not os.path.isdir(images_root):
+        print(f"\ {images_root} not found.")
+        return
+    if not os.path.exists(captions_file_path):
+        print(f"{captions_file_path} not found")
+        return
+
+    # Hyperparameters
+    epochs = 100
+    batch_size = 32
+    embed_size = 300
+    hidden_size = 512
+    lr = 1e-3
+    vocab_size = 8000
+    subset = 5000
+
+    # 2. Build Model and Dataloaders
+    vocab = build_vocab_from_captions(captions_file_path, min_freq=2, max_size=vocab_size)
+
+    print("--- generating model ---")
+    encoder = EncoderCLIP(device=device)
+    decoder = DecoderGRU(len(vocab), embed_size=embed_size, hidden_size=hidden_size)
+    model = CaptioningModel(encoder, decoder).to(device)
+    print("Captioning model generated")
+
+    train_loader, val_loader = make_dataloaders(images_root, captions_file_path, vocab, encoder, batch_size=batch_size, subset=subset)
+
+    # 3. Trainer & Optimizer
+    print("Trainer and Optimizer getting ready")
+    os.makedirs(DRIVE_CHECKPOINT_FOLDER, exist_ok=True)
+    trainer = Trainer(model, vocab, device=device, save_dir=DRIVE_CHECKPOINT_FOLDER)
+    # training decoder parameters
+    optimizer = torch.optim.Adam([p for p in model.parameters() if p.requires_grad], lr=lr)
+    print(" Trainer and Optimizer are ready.")
+
+    # 4. Training Loop
+    log_file = os.path.join(DRIVE_CHECKPOINT_FOLDER, 'loss_log.csv')
+
+    if not os.path.exists(log_file):
+        with open(log_file, mode='w', newline='') as f:
+            writer = csv.writer(f)
+            writer.writerow(['epoch', 'train_loss', 'val_loss'])
+
+    best_val_loss = float('inf')
+    patience = 5
+    counter = 0
+
+    print("training loop starts")
+    for epoch in range(1, epochs + 1):
+        train_loss = trainer.train_epoch(train_loader, optimizer, epoch)
+        val_loss = trainer.validate(val_loader)
+        print(f"🚀 Epoch {epoch}: Train Loss={train_loss:.4f}, Val Loss={val_loss:.4f}")
+
+        with open(log_file, mode='a', newline='') as f:
+            writer = csv.writer(f)
+            writer.writerow([epoch, train_loss, val_loss])
+
+        if val_loss < best_val_loss:
+            best_val_loss = val_loss
+            counter = 0
+            trainer.save_checkpoint(epoch, optimizer, name='best_clip_gru_caption.pt')
+            print(" Validation loss decreased,the best checkpoint saved.")
+        else:
+            counter += 1
+            print(f"no increase in val loss: {counter}/{patience}")
+            if counter >= patience:
+                print(f" Early stopping in Epoch {epoch} activated.")
+                break
+
+    print('Training finished')
+
+    # 5. Demo captions and Plot 
+  
+
+    # Demo captions
+    print("--- generating sample captions---")
+    try:
+        trainer.load_checkpoint(os.path.join(DRIVE_CHECKPOINT_FOLDER, 'best_clip_gru_caption.pt'))
+    except FileNotFoundError:
+        print("the best checkpoint not found,using the curreny one.")
+        pass
+
+    model.eval()
+    with torch.no_grad():
+        images, captions, lengths = next(iter(val_loader))
+        images = images.to(device)
+
+        gen_ids = model.generate(images[:4], max_len=20,
+                                 sos_idx=vocab.word2idx[vocab.SOS],
+                                 eos_idx=vocab.word2idx[vocab.EOS],
+                                 device=device)
+
+        for i in range(min(4, len(gen_ids))):
+            gen = vocab.decode(gen_ids[i])
+            gt_ids = captions[i].cpu().tolist()
+            gt = vocab.decode(gt_ids)
+            print('GT  :', gt)
+            print('PRED:', gen)
+            print('---')
+
+
+    # Plot losses
+    print("\n--- plotting Loss ---")
+    try:
+        df = pd.read_csv(log_file)
+        plt.figure(figsize=(10, 6))
+        plt.plot(df['epoch'], df['train_loss'], label='Train Loss')
+        plt.plot(df['epoch'], df['val_loss'], label='Val Loss')
+        plt.xlabel('Epoch')
+        plt.ylabel('Loss')
+        plt.title('Training and Validation Loss Over Epochs')
+        plt.legend()
+        plt.grid(True)
+        # saving the plot in drive
+        plt.savefig(os.path.join(DRIVE_CHECKPOINT_FOLDER, 'loss_plot.png'))
+        plt.show()
+        print(f"loss plot saved: {os.path.join(DRIVE_CHECKPOINT_FOLDER, 'loss_plot.png')}")
+    except FileNotFoundError:
+        print("file not found,cannot plot")
+    except Exception as e:
+        print(f"error in plotting: {e}")
+
+
+if __name__ == '__main__':
+    main()
