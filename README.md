@@ -62,9 +62,9 @@ The following figures are reproduced **from the project report**. The report des
 
 | | |
 | --- | --- |
-| ![Woman illustration with generated caption](assets/woman_flowers.jpeg) | ![Purple flowers with generated caption](assets/purple_flowers.jpeg) |
-| ![Food plate with generated caption](assets/food_plate.jpeg) | ![Watercolor leaves with generated caption](assets/watercolor_leaves.jpeg) |
-| ![Living room with generated caption](assets/living_room.jpeg) | ![Green dinosaur with generated caption](assets/green_dinosaur.png) |
+| ![Woman illustration with generated caption](woman_flowers.jpeg) | ![Purple flowers with generated caption](purple_flowers.jpeg) |
+| ![Food plate with generated caption](food_plate.jpeg) | ![Watercolor leaves with generated caption](watercolor_leaves.jpeg) |
+| ![Living room with generated caption](living_room.jpeg) | ![Green dinosaur with generated caption](green_dinosaur.png) |
 
 ## Outputs described in the report
 
